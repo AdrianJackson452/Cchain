@@ -10,7 +10,7 @@ chain.py  -  زنجیره‌ی Xray + ساب‌سرور روی همان یک پ�
 - یک پورت برای هر دو کار: اگه درخواست HTTP باشه ساب می‌ده، وگرنه ترافیک رو به Xray می‌ده
 - لینک ساب:  http://IP:PORT/sub
 """
-import argparse, asyncio, base64, copy, json, os, platform, re, secrets, shutil, subprocess, sys, time, urllib.request, uuid, zipfile
+import argparse, asyncio, base64, copy, json, os, platform, re, secrets, shutil, signal, subprocess, sys, time, urllib.request, uuid, zipfile
 from urllib.parse import urlsplit, parse_qs, unquote, quote
 
 CFG = "/usr/local/etc/xray/config.json"
@@ -241,20 +241,55 @@ def fetch_sub(url):
     return items
 
 
+def xray_pids():
+    """بدون pgrep/pkill (توی خیلی از کانتینرها نیستن) پروسه‌ها رو از /proc پیدا می‌کنه."""
+    pids = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat", errors="replace") as f:
+                s = f.read()
+        except OSError:
+            continue
+        name = s[s.find("(") + 1:s.rfind(")")]
+        state = s[s.rfind(")") + 2:][:1]
+        if name == "xray" and state != "Z":
+            pids.append(int(d))
+    return pids
+
+
 def xray_running():
-    return subprocess.run(["pgrep", "-x", "xray"], capture_output=True).returncode == 0
+    return bool(xray_pids())
+
+
+def stop_xray():
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in xray_pids():
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        for _ in range(30):
+            if not xray_running():
+                return
+            time.sleep(0.1)
 
 
 def restart_xray():
     """اول systemd؛ اگه نبود (مثلاً توی کانتینر) خودش xray رو اجرا می‌کنه."""
-    r = subprocess.run(["systemctl", "restart", "xray"], capture_output=True)
-    if r.returncode == 0:
-        return
-    subprocess.run(["pkill", "-x", "xray"], capture_output=True)
-    time.sleep(1)
-    subprocess.Popen(["xray", "run", "-config", CFG], stdout=open(DIR + "/xray.log", "a"),
-                     stderr=subprocess.STDOUT, start_new_session=True)
-    time.sleep(1)
+    if shutil.which("systemctl"):
+        r = subprocess.run(["systemctl", "restart", "xray"], capture_output=True)
+        if r.returncode == 0:
+            return
+    stop_xray()
+    with open(DIR + "/xray.log", "a") as log:
+        p = subprocess.Popen(["xray", "run", "-config", CFG], stdout=log,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    time.sleep(2)
+    if p.poll() is not None:
+        with open(DIR + "/xray.log", errors="replace") as f:
+            raise RuntimeError("Xray اجرا نشد:\n" + f.read()[-800:])
 
 
 def fix_plain(ob):
