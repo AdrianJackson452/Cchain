@@ -10,7 +10,7 @@ chain.py  -  زنجیره‌ی Xray + ساب‌سرور روی همان یک پ�
 - یک پورت برای هر دو کار: اگه درخواست HTTP باشه ساب می‌ده، وگرنه ترافیک رو به Xray می‌ده
 - لینک ساب:  http://IP:PORT/sub
 """
-import argparse, asyncio, base64, json, os, platform, re, secrets, shutil, subprocess, sys, time, urllib.request, uuid, zipfile
+import argparse, asyncio, base64, copy, json, os, platform, re, secrets, shutil, subprocess, sys, time, urllib.request, uuid, zipfile
 from urllib.parse import urlsplit, parse_qs, unquote, quote
 
 CFG = "/usr/local/etc/xray/config.json"
@@ -258,14 +258,13 @@ def restart_xray():
 
 
 def fix_plain(ob):
-    """Xray جدید vless بدون رمزنگاری به IP عمومی رو رد می‌کنه؛ اما دامنه رو قبول می‌کنه.
-    آدرس IP رو به معادل دامنه‌ایش (sslip.io) تبدیل می‌کنیم."""
+    """Xray جدید vless بدون رمزنگاری به آدرس عمومی رو رد می‌کنه، ولی به آدرس خصوصی (127.0.0.1) اجازه می‌ده.
+    پس خروجی رو به یک پورت محلی می‌فرستیم و یک ورودی dokodemo همون ترافیک رو خام به سرور اصلی می‌رسونه."""
     try:
         if ob["protocol"] == "vless" and ob["streamSettings"].get("security") == "none":
             v = ob["settings"]["vnext"][0]
-            if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", v["address"]):
-                v["address"] = v["address"] + ".sslip.io"
-                return True
+            ob["_fw"] = (v["address"], int(v["port"]))
+            return True
     except Exception:
         pass
     return False
@@ -291,13 +290,25 @@ def client_link(uid, ip, pport, st, name):
 
 
 def make_cfg(entries, st):
-    clients, outbounds, rules = [], [], []
+    clients, outbounds, rules, extra_in = [], [], [], []
     for i, (name, ob, uid) in enumerate(entries):
         email, tag = f"u{i}", f"o{i}"
         c = {"id": uid, "email": email}
         if TRANSPORT == "tcp":
             c["flow"] = "xtls-rprx-vision"
         clients.append(c)
+        ob = copy.deepcopy(ob)
+        fw = ob.pop("_fw", None)
+        if fw:
+            lp = 20000 + i
+            if lp in (XPORT, st.get("port")):
+                lp += 1000
+            ob["settings"]["vnext"][0]["address"] = "127.0.0.1"
+            ob["settings"]["vnext"][0]["port"] = lp
+            extra_in.append({"tag": f"fw{i}", "listen": "127.0.0.1", "port": lp,
+                             "protocol": "dokodemo-door",
+                             "settings": {"address": fw[0], "port": fw[1], "network": "tcp"}})
+            rules.append({"type": "field", "inboundTag": [f"fw{i}"], "outboundTag": "direct"})
         ob["tag"] = tag
         outbounds.append(ob)
         rules.append({"type": "field", "inboundTag": ["in"], "user": [email], "outboundTag": tag})
@@ -308,7 +319,7 @@ def make_cfg(entries, st):
             "tag": "in", "listen": "127.0.0.1", "port": XPORT, "protocol": "vless",
             "settings": {"clients": clients, "decryption": "none"},
             "streamSettings": inbound_stream(st),
-            "sniffing": {"enabled": True, "destOverride": ["http", "tls"]}}],
+            "sniffing": {"enabled": True, "destOverride": ["http", "tls"]}}] + extra_in,
         "outbounds": outbounds,
         "routing": {"domainStrategy": "AsIs", "rules": rules},
     }
@@ -325,10 +336,11 @@ def build(args, st):
     entries = []
     for name, ob in items:
         if fix_plain(ob):
-            print(f"توجه: «{name}» بدون رمزنگاری است (vless ساده)", flush=True)
+            print(f"توجه: «{name}» بدون رمزنگاری است (vless ساده؛ از مسیر محلی عبور می‌کنه)", flush=True)
         entries.append((name, ob, st["uuids"].setdefault(name, str(uuid.uuid4()))))
 
     old_text = open(CFG).read() if os.path.exists(CFG) else ""
+    shown = set()
     while True:
         if not entries:
             raise RuntimeError("هیچ کانفیگ سالمی نموند")
@@ -344,7 +356,13 @@ def build(args, st):
             open(CFG, "w").write(old_text)
             raise RuntimeError("کانفیگ خطا داره:\n" + out[-800:])
         bad = entries.pop(int(m.group(1)))
-        print(f"رد شد (Xray قبول نکرد): {bad[0]}", flush=True)
+        reason = [l for l in out.splitlines() if "infra/conf" in l or "failed" in l.lower()]
+        reason = (reason[-1] if reason else out.strip().splitlines()[-1])[-300:]
+        if reason not in shown:
+            shown.add(reason)
+            print("علت رد شدن:", reason, flush=True)
+        print(f"رد شد: {bad[0]}", flush=True)
+        open(DIR + "/last_error.txt", "w").write(out)
 
     changed = new_text != old_text
     if changed or not xray_running():
