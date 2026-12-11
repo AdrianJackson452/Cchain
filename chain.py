@@ -22,6 +22,7 @@ REFRESH_HOURS = 6
 
 SUB64 = ""
 XPORT = 10443  # پورت داخلی Xray (فقط روی 127.0.0.1)
+TRANSPORT = "xhttp"  # xhttp (پیش‌فرض) یا tcp
 
 
 def b64d(s):
@@ -270,11 +271,33 @@ def fix_plain(ob):
     return False
 
 
+def inbound_stream(st):
+    ss = {"network": TRANSPORT, "security": "reality", "realitySettings": {
+        "dest": SNI + ":443", "serverNames": [SNI],
+        "privateKey": st["priv"], "shortIds": [st["sid"]]}}
+    if TRANSPORT == "xhttp":
+        ss["xhttpSettings"] = {"path": st["xpath"], "mode": "auto"}
+    return ss
+
+
+def client_link(uid, ip, pport, st, name):
+    base = (f"vless://{uid}@{ip}:{pport}?encryption=none&security=reality"
+            f"&sni={SNI}&fp=chrome&pbk={st['pub']}&sid={st['sid']}")
+    if TRANSPORT == "xhttp":
+        base += f"&type=xhttp&path={quote(st['xpath'], safe='')}&mode=auto"
+    else:
+        base += "&flow=xtls-rprx-vision&type=tcp"
+    return base + "#" + quote(name)
+
+
 def make_cfg(entries, st):
     clients, outbounds, rules = [], [], []
     for i, (name, ob, uid) in enumerate(entries):
         email, tag = f"u{i}", f"o{i}"
-        clients.append({"id": uid, "email": email, "flow": "xtls-rprx-vision"})
+        c = {"id": uid, "email": email}
+        if TRANSPORT == "tcp":
+            c["flow"] = "xtls-rprx-vision"
+        clients.append(c)
         ob["tag"] = tag
         outbounds.append(ob)
         rules.append({"type": "field", "inboundTag": ["in"], "user": [email], "outboundTag": tag})
@@ -284,9 +307,7 @@ def make_cfg(entries, st):
         "inbounds": [{
             "tag": "in", "listen": "127.0.0.1", "port": XPORT, "protocol": "vless",
             "settings": {"clients": clients, "decryption": "none"},
-            "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
-                "dest": SNI + ":443", "serverNames": [SNI],
-                "privateKey": st["priv"], "shortIds": [st["sid"]]}},
+            "streamSettings": inbound_stream(st),
             "sniffing": {"enabled": True, "destOverride": ["http", "tls"]}}],
         "outbounds": outbounds,
         "routing": {"domainStrategy": "AsIs", "rules": rules},
@@ -328,9 +349,7 @@ def build(args, st):
     changed = new_text != old_text
     if changed or not xray_running():
         restart_xray()
-    links = [f"vless://{uid}@{ip}:{pport}?encryption=none&flow=xtls-rprx-vision&security=reality"
-             f"&sni={SNI}&fp=chrome&pbk={st['pub']}&sid={st['sid']}&type=tcp#{quote(name)}"
-             for name, ob, uid in entries]
+    links = [client_link(uid, ip, pport, st, name) for name, ob, uid in entries]
     json.dump(st, open(STATE, "w"))
     SUB64 = base64.b64encode("\n".join(links).encode()).decode()
     open(DIR + "/links.txt", "w").write("\n".join(links))
@@ -408,18 +427,21 @@ async def serve(args, st):
 
 
 def main():
-    global XPORT
+    global XPORT, TRANSPORT
     ap = argparse.ArgumentParser()
     ap.add_argument("--sub", default=DEFAULT_SUB)
     ap.add_argument("--port", type=int, help="پورتی که روی سرور بسته می‌شه")
     ap.add_argument("--public-port", type=int, help="پورت عمومی (اگه با پورت داخلی فرق داره)")
     ap.add_argument("--ip")
+    ap.add_argument("--transport", choices=["xhttp", "tcp"], default="xhttp")
     args = ap.parse_args()
     os.makedirs(DIR, exist_ok=True)
     ensure_xray()
     st = load_state()
     st["port"] = get_bind_port(args.port, st)
     st["public_port"] = get_public_port(args.public_port, st["port"])
+    TRANSPORT = args.transport
+    st.setdefault("xpath", "/" + secrets.token_hex(4))
     if XPORT == st["port"]:
         XPORT += 1
     ip, n, ch = build(args, st)
