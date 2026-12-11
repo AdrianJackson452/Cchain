@@ -10,7 +10,7 @@ chain.py  -  زنجیره‌ی Xray + ساب‌سرور روی همان یک پ�
 - یک پورت برای هر دو کار: اگه درخواست HTTP باشه ساب می‌ده، وگرنه ترافیک رو به Xray می‌ده
 - لینک ساب:  http://IP:PORT/sub
 """
-import argparse, asyncio, base64, json, os, secrets, subprocess, sys, urllib.request, uuid
+import argparse, asyncio, base64, json, os, platform, secrets, shutil, subprocess, sys, time, urllib.request, uuid, zipfile
 from urllib.parse import urlsplit, parse_qs, unquote, quote
 
 CFG = "/usr/local/etc/xray/config.json"
@@ -58,6 +58,10 @@ def get_bind_port(forced=None, st=None):
         pass
     if st and st.get("port"):
         return int(st["port"])
+    if sys.stdin.isatty():
+        v = input("پورتی که توی کنسول هاست باز کردی (پورت داخلی): ").strip()
+        if v.isdigit():
+            return int(v)
     sys.exit("پورت پیدا نشد؛ با --port بده")
 
 
@@ -68,7 +72,29 @@ def get_public_port(forced, bind):
         v = os.environ.get(k, "")
         if v.isdigit():
             return int(v)
+    if sys.stdin.isatty():
+        v = input(f"پورت عمومی؟ (اگه با {bind} فرق نداره فقط Enter بزن): ").strip()
+        if v.isdigit():
+            return int(v)
     return bind
+
+
+def ensure_xray():
+    if shutil.which("xray"):
+        return
+    name = {"x86_64": "Xray-linux-64.zip", "aarch64": "Xray-linux-arm64-v8a.zip"}.get(platform.machine())
+    if not name:
+        sys.exit("معماری سرور پشتیبانی نمی‌شه: " + platform.machine())
+    print("در حال دانلود Xray ...", flush=True)
+    url = "https://github.com/XTLS/Xray-core/releases/latest/download/" + name
+    data = urllib.request.urlopen(url, timeout=120).read()
+    open("/tmp/xray.zip", "wb").write(data)
+    with zipfile.ZipFile("/tmp/xray.zip") as z:
+        for n in ("xray", "geoip.dat", "geosite.dat"):
+            if n in z.namelist():
+                z.extract(n, "/usr/local/bin")
+    os.chmod("/usr/local/bin/xray", 0o755)
+    os.makedirs("/usr/local/etc/xray", exist_ok=True)
 
 
 def stream(net, sec, p, addr):
@@ -204,6 +230,22 @@ def fetch_sub(url):
     return items
 
 
+def xray_running():
+    return subprocess.run(["pgrep", "-x", "xray"], capture_output=True).returncode == 0
+
+
+def restart_xray():
+    """اول systemd؛ اگه نبود (مثلاً توی کانتینر) خودش xray رو اجرا می‌کنه."""
+    r = subprocess.run(["systemctl", "restart", "xray"], capture_output=True)
+    if r.returncode == 0:
+        return
+    subprocess.run(["pkill", "-x", "xray"], capture_output=True)
+    time.sleep(1)
+    subprocess.Popen(["xray", "run", "-config", CFG], stdout=open(DIR + "/xray.log", "a"),
+                     stderr=subprocess.STDOUT, start_new_session=True)
+    time.sleep(1)
+
+
 def build(args, st):
     """کانفیگ Xray و ساب جدید رو می‌سازه. اگه کانفیگ عوض شد True برمی‌گردونه."""
     global SUB64
@@ -245,7 +287,8 @@ def build(args, st):
         if t.returncode != 0:
             open(CFG, "w").write(old_text)
             raise RuntimeError("کانفیگ خطا داره:\n" + t.stdout + t.stderr)
-        subprocess.run(["systemctl", "restart", "xray"])
+    if changed or not xray_running():
+        restart_xray()
     json.dump(st, open(STATE, "w"))
     SUB64 = base64.b64encode("\n".join(links).encode()).decode()
     open(DIR + "/links.txt", "w").write("\n".join(links))
@@ -331,6 +374,7 @@ def main():
     ap.add_argument("--ip")
     args = ap.parse_args()
     os.makedirs(DIR, exist_ok=True)
+    ensure_xray()
     st = load_state()
     st["port"] = get_bind_port(args.port, st)
     st["public_port"] = get_public_port(args.public_port, st["port"])
