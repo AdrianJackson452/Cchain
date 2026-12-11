@@ -10,7 +10,7 @@ chain.py  -  زنجیره‌ی Xray + ساب‌سرور روی همان یک پ�
 - یک پورت برای هر دو کار: اگه درخواست HTTP باشه ساب می‌ده، وگرنه ترافیک رو به Xray می‌ده
 - لینک ساب:  http://IP:PORT/sub
 """
-import argparse, asyncio, base64, json, os, platform, secrets, shutil, subprocess, sys, time, urllib.request, uuid, zipfile
+import argparse, asyncio, base64, json, os, platform, re, secrets, shutil, subprocess, sys, time, urllib.request, uuid, zipfile
 from urllib.parse import urlsplit, parse_qs, unquote, quote
 
 CFG = "/usr/local/etc/xray/config.json"
@@ -43,16 +43,26 @@ def get_ip(forced=None):
     sys.exit("IPv4 عمومی پیدا نشد؛ با --ip بده")
 
 
+def ssh_port():
+    try:
+        return int(os.environ["SSH_CONNECTION"].split()[3])
+    except Exception:
+        return None
+
+
 def get_bind_port(forced=None, st=None):
+    sp = ssh_port()
     if forced:
+        if forced == sp:
+            sys.exit(f"پورت {forced} مال SSH است؛ یک پورت جدا از کنسول هاست اضافه کن")
         return forced
     for k in ("SERVER_PORT", "PORT", "P_SERVER_PORT", "APP_PORT"):
         v = os.environ.get(k, "")
-        if v.isdigit():
+        if v.isdigit() and int(v) != sp:
             return int(v)
     try:  # کانفیگ قدیمی خود کاربر (نه کانفیگ این اسکریپت)
         ib = json.load(open(CFG))["inbounds"][0]
-        if ib.get("listen") != "127.0.0.1":
+        if ib.get("listen") != "127.0.0.1" and int(ib["port"]) != sp:
             return int(ib["port"])
     except Exception:
         pass
@@ -60,7 +70,7 @@ def get_bind_port(forced=None, st=None):
         return int(st["port"])
     if sys.stdin.isatty():
         v = input("پورتی که توی کنسول هاست باز کردی (پورت داخلی): ").strip()
-        if v.isdigit():
+        if v.isdigit() and int(v) != sp:
             return int(v)
     sys.exit("پورت پیدا نشد؛ با --port بده")
 
@@ -246,26 +256,30 @@ def restart_xray():
     time.sleep(1)
 
 
-def build(args, st):
-    """کانفیگ Xray و ساب جدید رو می‌سازه. اگه کانفیگ عوض شد True برمی‌گردونه."""
-    global SUB64
-    items = fetch_sub(args.sub)
-    if not items:
-        raise RuntimeError("هیچ کانفیگی از ساب خونده نشد")
-    ip = get_ip(args.ip)
-    pport = st["public_port"]
-    clients, outbounds, rules, links = [], [], [], []
-    for i, (name, ob) in enumerate(items):
-        uid = st["uuids"].setdefault(name, str(uuid.uuid4()))
+def fix_plain(ob):
+    """Xray جدید vless بدون رمزنگاری به IP عمومی رو رد می‌کنه؛ اما دامنه رو قبول می‌کنه.
+    آدرس IP رو به معادل دامنه‌ایش (sslip.io) تبدیل می‌کنیم."""
+    try:
+        if ob["protocol"] == "vless" and ob["streamSettings"].get("security") == "none":
+            v = ob["settings"]["vnext"][0]
+            if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", v["address"]):
+                v["address"] = v["address"] + ".sslip.io"
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def make_cfg(entries, st):
+    clients, outbounds, rules = [], [], []
+    for i, (name, ob, uid) in enumerate(entries):
         email, tag = f"u{i}", f"o{i}"
         clients.append({"id": uid, "email": email, "flow": "xtls-rprx-vision"})
         ob["tag"] = tag
         outbounds.append(ob)
         rules.append({"type": "field", "inboundTag": ["in"], "user": [email], "outboundTag": tag})
-        links.append(f"vless://{uid}@{ip}:{pport}?encryption=none&flow=xtls-rprx-vision&security=reality"
-                     f"&sni={SNI}&fp=chrome&pbk={st['pub']}&sid={st['sid']}&type=tcp#{quote(name)}")
     outbounds += [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}]
-    cfg = {
+    return {
         "log": {"loglevel": "warning"},
         "inbounds": [{
             "tag": "in", "listen": "127.0.0.1", "port": XPORT, "protocol": "vless",
@@ -277,18 +291,46 @@ def build(args, st):
         "outbounds": outbounds,
         "routing": {"domainStrategy": "AsIs", "rules": rules},
     }
-    new_text = json.dumps(cfg, indent=1, ensure_ascii=False)
+
+
+def build(args, st):
+    """کانفیگ Xray و ساب جدید رو می‌سازه. اگه کانفیگ عوض شد True برمی‌گردونه."""
+    global SUB64
+    items = fetch_sub(args.sub)
+    if not items:
+        raise RuntimeError("هیچ کانفیگی از ساب خونده نشد")
+    ip = get_ip(args.ip)
+    pport = st["public_port"]
+    entries = []
+    for name, ob in items:
+        if fix_plain(ob):
+            print(f"توجه: «{name}» بدون رمزنگاری است (vless ساده)", flush=True)
+        entries.append((name, ob, st["uuids"].setdefault(name, str(uuid.uuid4()))))
+
     old_text = open(CFG).read() if os.path.exists(CFG) else ""
-    changed = new_text != old_text
-    if changed:
+    while True:
+        if not entries:
+            raise RuntimeError("هیچ کانفیگ سالمی نموند")
+        new_text = json.dumps(make_cfg(entries, st), indent=1, ensure_ascii=False)
         open(CFG, "w").write(new_text)
         os.chmod(CFG, 0o644)
         t = subprocess.run(["xray", "run", "-test", "-config", CFG], capture_output=True, text=True)
-        if t.returncode != 0:
+        if t.returncode == 0:
+            break
+        out = t.stdout + t.stderr
+        m = re.search(r"outbound config with tag o(\d+)", out)
+        if not m or int(m.group(1)) >= len(entries):
             open(CFG, "w").write(old_text)
-            raise RuntimeError("کانفیگ خطا داره:\n" + t.stdout + t.stderr)
+            raise RuntimeError("کانفیگ خطا داره:\n" + out[-800:])
+        bad = entries.pop(int(m.group(1)))
+        print(f"رد شد (Xray قبول نکرد): {bad[0]}", flush=True)
+
+    changed = new_text != old_text
     if changed or not xray_running():
         restart_xray()
+    links = [f"vless://{uid}@{ip}:{pport}?encryption=none&flow=xtls-rprx-vision&security=reality"
+             f"&sni={SNI}&fp=chrome&pbk={st['pub']}&sid={st['sid']}&type=tcp#{quote(name)}"
+             for name, ob, uid in entries]
     json.dump(st, open(STATE, "w"))
     SUB64 = base64.b64encode("\n".join(links).encode()).decode()
     open(DIR + "/links.txt", "w").write("\n".join(links))
